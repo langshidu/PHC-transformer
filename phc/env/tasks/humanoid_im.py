@@ -38,8 +38,14 @@ class HumanoidIm(humanoid_amp_task.HumanoidAMPTask):
         self._full_body_reward = cfg["env"].get("full_body_reward", True)
         self._fut_tracks = cfg["env"].get("fut_tracks", False)
         self._fut_tracks_dropout = cfg["env"].get("fut_tracks_dropout", False)
+        self._transformer_ref_offsets = cfg["env"].get("transformerRefOffsets", None)
+        if self._transformer_ref_offsets is not None:
+            self._transformer_ref_offsets = list(self._transformer_ref_offsets)
+            self._fut_tracks = True
         self.seq_motions = cfg["env"].get("seq_motions", False)
-        if self._fut_tracks:
+        if self._transformer_ref_offsets is not None:
+            self._num_traj_samples = len(self._transformer_ref_offsets)
+        elif self._fut_tracks:
             self._num_traj_samples = cfg["env"]["numTrajSamples"]
         else:
             self._num_traj_samples = 1
@@ -60,6 +66,8 @@ class HumanoidIm(humanoid_amp_task.HumanoidAMPTask):
         self.device = "cpu"
         if self.device_type == "cuda" or self.device_type == "GPU":
             self.device = "cuda" + ":" + str(self.device_id)
+        if self._transformer_ref_offsets is not None:
+            self._transformer_ref_offsets = torch.as_tensor(self._transformer_ref_offsets, dtype=torch.float32, device=self.device)
 
         self._track_bodies = cfg["env"].get("trackBodies", self._full_track_bodies)
         self._track_bodies_id = self._build_key_body_ids_tensor(self._track_bodies)
@@ -524,6 +532,7 @@ class HumanoidIm(humanoid_amp_task.HumanoidAMPTask):
         task_obs_detail['target'] = self.get_task_obs_size()
         task_obs_detail['fut_tracks'] = self._fut_tracks
         task_obs_detail['num_traj_samples'] = self._num_traj_samples
+        task_obs_detail['transformer_ref_offsets'] = None if self._transformer_ref_offsets is None else self._transformer_ref_offsets.detach().cpu().tolist()
         task_obs_detail['obs_v'] = self.obs_v
         task_obs_detail['track_bodies'] = self._track_bodies
         task_obs_detail['models_path'] = self.models_path
@@ -743,8 +752,13 @@ class HumanoidIm(humanoid_amp_task.HumanoidAMPTask):
         if self._fut_tracks:
             time_steps = self._num_traj_samples
             B = env_ids.shape[0]
-            time_internals = torch.arange(time_steps).to(self.device).repeat(B).view(-1, time_steps) * self._traj_sample_timestep
-            motion_times_steps = ((self.progress_buf[env_ids, None] + 1) * self.dt + time_internals + self._motion_start_times[env_ids, None] + self._motion_start_times_offset[env_ids, None]).flatten()  # Next frame, so +1
+            if self._transformer_ref_offsets is None:
+                time_internals = torch.arange(time_steps).to(self.device).repeat(B).view(-1, time_steps) * self._traj_sample_timestep
+                motion_times_base = (self.progress_buf[env_ids, None] + 1) * self.dt  # Next frame, so +1
+            else:
+                time_internals = self._transformer_ref_offsets.view(1, -1).repeat(B, 1) * self.dt
+                motion_times_base = self.progress_buf[env_ids, None] * self.dt
+            motion_times_steps = (motion_times_base + time_internals + self._motion_start_times[env_ids, None] + self._motion_start_times_offset[env_ids, None]).flatten()
             env_ids_steps = self._sampled_motion_ids[env_ids].repeat_interleave(time_steps)
             motion_res = self._get_state_from_motionlib_cache(env_ids_steps, motion_times_steps, self._global_offset[env_ids].repeat_interleave(time_steps, dim=0).view(-1, 3))  # pass in the env_ids such that the motion is in synced.
 
